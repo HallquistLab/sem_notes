@@ -7,7 +7,7 @@ author: "Michael Hallquist"
 
 These notes introduce within- and between-cluster effects, random slopes, and multilevel factor models. The Mplus examples retain the original teaching inputs and saved outputs. The default render reads these outputs; it does not run Mplus. To re-estimate the examples, install Mplus, set `SEM_RUN_MPLUS=true`, and optionally set `MPLUS_COMMAND` to the executable path.
 
-Lavaan now supports two-level SEM; see the [multilevel tutorial](https://lavaan.ugent.be/tutorial/multilevel.html) for current capabilities and version requirements. A runnable lavaan example appears at the end of these notes. The Mplus examples remain useful for comparing observed and latent decompositions and richer multilevel specifications.
+Lavaan now supports two-level continuous SEM; see the [multilevel tutorial](https://lavaan.ugent.be/tutorial/multilevel.html) for current capabilities and version requirements. A runnable `lavaan` example appears at the end of these notes. The Mplus examples remain valuable for comparing observed and latent decompositions, random slopes, and richer multilevel specifications that `lavaan` does not yet support.
 
 The `MplusAutomation` package connects R and Mplus and reads the saved text output into R lists and data frames. See [Hallquist and Wiley (2018)](https://doi.org/10.1080/10705511.2017.1402334).
 
@@ -15,39 +15,126 @@ The `MplusAutomation` package connects R and Mplus and reads the saved text outp
 #| label: "setup"
 #| include: false
 library(knitr)
-library(MASS)
 library(tidyverse)
 library(lavaan)
-library(modelr)
-library(semPlot)
-library(semTools)
-library(DiagrammeR)
 library(MplusAutomation)
-library(texreg)
 library(lme4)
-knitr::opts_chunk$set(echo = TRUE) #print code by default
-options(digits=3)
+knitr::opts_chunk$set(echo = TRUE) # print code by default
+options(digits = 3)
 options(width = 200)
-set.seed(15092) #to make simulated data the same across computers
-
-#small function to plot all SEM diagrams using
-semPaths_default <- function(lavObject, sizeMan=15, ...) {
-  require(semPlot)
-  semPaths(lavObject, nCharNodes = 0, sizeMan=sizeMan, sizeMan2=4, sizeLat = 13, sizeLat2=7, ...)
-}
+set.seed(15092) # to make simulated data the same across computers
 
 source("../scripts/mplus_examples.R")
+
+# Clean HTML table helper for MplusAutomation parameter estimates
+mplus_param_table <- function(fit, type = c("unstandardized", "stdyx.standardized"),
+                              keep_headers = NULL, drop_fixed = TRUE, caption = NULL) {
+  type <- match.arg(type)
+  res <- if (!is.null(fit$results)) fit$results else fit
+  df <- res$parameters[[type]]
+  if (is.null(df) || nrow(df) == 0) return(invisible(NULL))
+  if (!is.null(keep_headers)) df <- df[df$paramHeader %in% keep_headers, , drop = FALSE]
+  if (drop_fixed) {
+    df <- df[!(df$se == 0 & df$est_se == 999), , drop = FALSE]
+  }
+  if (nrow(df) == 0) return(invisible(NULL))
+
+  fmt_p <- function(p) {
+    ifelse(is.na(p) | p >= 999, "—",
+           ifelse(p < 0.001, "< .001", sprintf("%.3f", p)))
+  }
+  fmt_num <- function(x, d = 3) {
+    ifelse(is.na(x) | abs(x) >= 999, "—", sprintf(paste0("%.", d, "f"), x))
+  }
+  param_label <- paste(df$paramHeader, df$param)
+  out <- data.frame(
+    Level = df$BetweenWithin,
+    Parameter = param_label,
+    Est = fmt_num(df$est, 3),
+    SE = fmt_num(df$se, 3),
+    z = fmt_num(df$est_se, 2),
+    p = fmt_p(df$pval),
+    stringsAsFactors = FALSE
+  )
+  knitr::kable(out, align = c("l", "l", "r", "r", "r", "r"),
+               row.names = FALSE, caption = caption)
+}
+
+# Clean fit-summary helper for one or more MplusAutomation fits
+mplus_fit_table <- function(fits, labels = names(fits), sort_by_aicc = FALSE, caption = NULL) {
+  rows <- Map(function(fit, lab) {
+    res <- if (!is.null(fit$results)) fit$results else fit
+    s <- res$summaries
+    get_num <- function(nm) if (!is.null(s[[nm]]) && length(s[[nm]]) > 0) as.numeric(s[[nm]]) else NA_real_
+    data.frame(
+      Model = lab,
+      npar = get_num("Parameters"),
+      LL = get_num("LL"),
+      ChiSq = get_num("ChiSqM_Value"),
+      df = get_num("ChiSqM_DF"),
+      CFI = get_num("CFI"),
+      RMSEA = get_num("RMSEA_Estimate"),
+      SRMR_W = get_num("SRMR.Within"),
+      SRMR_B = get_num("SRMR.Between"),
+      AICc = get_num("AICC"),
+      BIC = get_num("BIC"),
+      stringsAsFactors = FALSE
+    )
+  }, fits, labels)
+  tbl <- do.call(rbind, rows)
+  if (sort_by_aicc) tbl <- tbl[order(tbl$AICc), , drop = FALSE]
+  fmt <- function(x, d = 3) ifelse(is.na(x), "—", sprintf(paste0("%.", d, "f"), x))
+  disp <- data.frame(
+    Model = tbl$Model,
+    npar = fmt(tbl$npar, 0),
+    LL = fmt(tbl$LL, 2),
+    `Chi-sq` = fmt(tbl$ChiSq, 2),
+    df = fmt(tbl$df, 0),
+    CFI = fmt(tbl$CFI, 3),
+    RMSEA = fmt(tbl$RMSEA, 3),
+    `SRMR (W)` = fmt(tbl$SRMR_W, 3),
+    `SRMR (B)` = fmt(tbl$SRMR_B, 3),
+    AICc = fmt(tbl$AICc, 2),
+    BIC = fmt(tbl$BIC, 2),
+    check.names = FALSE,
+    stringsAsFactors = FALSE
+  )
+  knitr::kable(disp, align = c("l", rep("r", 10)), row.names = FALSE, caption = caption)
+}
+
+# Satorra-Bentler / Yuan-Bentler MLR scaled chi-square difference test
+mplus_mlr_lrt <- function(m_restricted, m_full, labels = c("Restricted", "Full")) {
+  s0 <- (if (!is.null(m_restricted$results)) m_restricted$results else m_restricted)$summaries
+  s1 <- (if (!is.null(m_full$results)) m_full$results else m_full)$summaries
+  cd <- (s0$Parameters * s0$LLCorrectionFactor - s1$Parameters * s1$LLCorrectionFactor) /
+    (s0$Parameters - s1$Parameters)
+  TRd <- -2 * (s0$LL - s1$LL) / cd
+  df_diff <- s1$Parameters - s0$Parameters
+  p_val <- pchisq(TRd, df = df_diff, lower.tail = FALSE)
+  list(
+    TRd = TRd, df = df_diff, cd = cd, p = p_val,
+    table = data.frame(
+      Model = labels,
+      npar = c(s0$Parameters, s1$Parameters),
+      LL = sprintf("%.2f", c(s0$LL, s1$LL)),
+      `Scaling factor (c)` = sprintf("%.4f", c(s0$LLCorrectionFactor, s1$LLCorrectionFactor)),
+      AICc = sprintf("%.2f", c(s0$AICC, s1$AICC)),
+      BIC = sprintf("%.2f", c(s0$BIC, s1$BIC)),
+      check.names = FALSE
+    )
+  )
+}
 ```
 
 # What is multilevel analysis?
 
-In the standard general linear model (GLM), we assume that observations are independent of each other. In particular, we assume that the residuals are distributed iid normal:
+In the standard general linear model (GLM), we assume that observations are independent of each other. In particular, we assume that the residuals are distributed i.i.d. normal:
 
 $$
-\begin{align*}
-Y &= B_0 + B_1 X_1 + B_2 X_2 + ... B_p X_p + \varepsilon \\
+\begin{aligned}
+Y &= B_0 + B_1 X_1 + B_2 X_2 + \dots + B_p X_p + \varepsilon \\
 \varepsilon &\sim \mathcal{N}(0, \sigma^2)
-\end{align*}
+\end{aligned}
 $$
 
 The assumption of independence is violated when:
@@ -58,201 +145,204 @@ The assumption of independence is violated when:
 Examples of multilevel/clustered data:
 
 1.  Trials of an experimental task nested within individual (e.g., reaction times or accuracy data)
-2.  A set of neurons (e.g., a population) measured in each animal, but with the goal of describing the pattern in a group of animals
+2.  A set of neurons (e.g., a population) measured in each animal, with the goal of describing the pattern in a group of animals
 3.  Longitudinal measurements of questionnaire or interview-based data
-4.  Students within classrooms within schools (a so-called three-level model)
+4.  Students within classrooms within schools (a three-level model)
 5.  Patients within therapy groups
 
-In each case, the goal of multilevel analyses, including multilevel SEM, is to account for both within-cluster and between-cluster variability explicitly. If we were to analyze the data ignoring the group structure, we would overestimate the degrees of freedom (since our observations are non-independent). And we could not separate within- versus between-cluster effects; instead, our parameters would reflect an unknown mixture of the two.
+In each case, the goal of multilevel analyses, including multilevel SEM, is to account for both within-cluster and between-cluster variability explicitly. If we were to analyze the data ignoring the group structure, we would overestimate the effective sample size and underestimate standard errors (since observations within clusters are non-independent). Moreover, we could not separate within- versus between-cluster effects; instead, our parameters would reflect an unknown mixture of the two.
 
 ## L1 versus L2 effects
 
-Multilevel analysis also allows the researcher to ask specific questions at each level of the model. Let's consider the case of students (L1) nested within schools (L2). More specifically, let's say we're interested in what student- and school-level factors influence test performance. At the school level (aka L2), we hypothesize that the student:teacher ratio influences reading performance such that more students per teacher is associated with poorer performance. By definition, the student:teacher ratio is only meaningful as a school-level variable (setting aside the possibility of classroom variation) and has no variation at the person level. This might look like:
+Multilevel analysis also allows the researcher to ask specific questions at each level of the model. Let's consider the case of students (L1) nested within schools (L2). More specifically, let's say we're interested in what student- and school-level factors influence test performance. At the school level (aka L2), we hypothesize that the student:teacher ratio influences reading performance such that more students per teacher is associated with poorer performance. By definition, the student:teacher ratio is only meaningful as a school-level variable (setting aside classroom variation) and has no variation at the person level. This might look like:
 
 ```{r}
 tt <- dplyr::tribble(
-~student, ~school, ~stratio, ~readtest,
-1, "Radio Park", 20, 15,
-2, "Radio Park", 20, 12,
-3, "Radio Park", 20, 19,
-4, "Corl Street", 16, 24,
-5, "Corl Street", 16, 27,
-6, "Corl Street", 16, 21
+  ~student, ~school, ~stratio, ~readtest,
+  1, "Radio Park", 20, 15,
+  2, "Radio Park", 20, 12,
+  3, "Radio Park", 20, 19,
+  4, "Corl Street", 16, 24,
+  5, "Corl Street", 16, 27,
+  6, "Corl Street", 16, 21
 )
 
 kable(tt)
 ```
 
-Notice that there is no student-specific variation in the `stratio`. This is the simplest case for a predictor because there is no concern that it could represent a mixture of student and school effects. That is, stratio cannot predict any L1 variance.
+Notice that there is no student-specific variation in `stratio`. This is the simplest case for a predictor because there is no concern that it could represent a mixture of student and school effects. That is, `stratio` cannot predict any L1 variance.
 
-We wish to represent the reading test performance for person *i* in school *j* as a function of reading speed. Some notation:
+We wish to represent the reading test performance for person $i$ in school $j$ as a function of the school's student:teacher ratio (`stratio`). Some notation:
 
 $$
-\begin{align*}
+\begin{aligned}
 \textrm{readtest}_{ij} &= \beta_{0j} + r_{ij} \\
-\beta_{0j} &= \gamma_{00} + \gamma_{01} \textrm{stratio}_j + \mu_{0j} \\
-\end{align*}
+\beta_{0j} &= \gamma_{00} + \gamma_{01} \textrm{stratio}_j + u_{0j}
+\end{aligned}
 $$
-In this notation, $\gamma_{01}$ represents the school-level effect of student:teacher ratio on test performance. We also allow for there to be normally distributed school-level variation in test performance, $\mu_{0j}$ around the sample average $\gamma_{00}$. To keep the $\beta_{0j}$ equation easy to interpret, L2 predictors are typically centered around the grand mean. This ensures that $\gamma_{00}$ retains the interpretation of the sample average test performance (fixed effect), and $\mu_{0j}$ is school variation around this mean (random effect).
+
+In this notation, $\gamma_{01}$ represents the school-level effect of student:teacher ratio on test performance. We also allow for normally distributed school-level variation in average test performance, $u_{0j}$, around the sample average $\gamma_{00}$ (we use $u_{0j}, u_{1j}$ for random effects here to avoid clashing with $\mu$ for latent means in growth modeling). To keep the $\beta_{0j}$ equation easy to interpret, L2 predictors are typically centered around the grand mean. This ensures that $\gamma_{00}$ retains the interpretation of the sample average test performance (fixed effect), and $u_{0j}$ is school variation around this mean (random effect).
 
 In addition, we might ask: what student characteristics enhance performance on standardized tests? These would be considered L1 predictors because they vary at the level of the student.
 
-For example, students who read more words per minute may perform better on a standardized reading comprehension exam.
+For example, students who read more words per minute (`readspeed`) may perform better on a standardized reading comprehension exam.
 
 ```{r}
-tt <- tt %>% add_column(readpermin=c(20, 14, 18, 25, 35, 30), .before="school")
+tt <- tt %>% add_column(readspeed = c(20, 14, 18, 25, 35, 30), .before = "school")
 kable(tt)
 ```
 
 ## Disaggregating within- versus between-cluster effects
 
-Importantly, the association between an L1 predictor and the outcome could reflect student and/or school variability. Perhaps students read more quickly because of an individual-level (aka L1) factor such as gray matter volume. Or might some schools have policies that promote better reading such that the average reading speed varies by school (i.e., at L2).
+Importantly, the association between an L1 predictor and the outcome could reflect student and/or school variability. Perhaps students read more quickly because of an individual-level (L1) factor such as cognitive processing speed. Or perhaps some schools have policies that promote better reading so that average reading speed varies across schools (L2).
 
-Because reading speed is an L1 variable (i.e., individual/student), it may have systematic variation at both the individual (L1) and school (L2) level. In conventional multilevel modeling (MLM), one can disentangle the variance at each level using appropriate centering (Curran & Bauer, 2011). In particular, the usual approach is to center the predictor (reading speed) around the school mean such that we now have a variable that represents deviation in reading speed relative to the school average. Then, we also compute the school means and include those as a predictor at L2. In this way, the effect of per-school reading speed on test performance can be examined specifically. Likewise, individual variation in reading speed not explainable by the school average can also be examined.
+Because reading speed is an L1 variable, it may have systematic variation at both the individual (L1) and school (L2) levels. In conventional multilevel modeling (MLM), one can disentangle the variance at each level using appropriate centering (Curran & Bauer, 2011). In particular, the usual approach is to center the predictor around the school mean so that we have a variable representing each student's deviation in reading speed relative to their school's average. Then we also compute the school means and include them as a predictor at L2. In this way, the effect of school-average reading speed on test performance can be examined separately from individual variation in reading speed within a school.
 
-More notation from the MLM world.
+Consider first an *uncentered* L1 predictor in MLM notation:
 
 $$
-\begin{align*}
+\begin{aligned}
 \textrm{readtest}_{ij} &= \beta_{0j} + \beta_{1j} \textrm{readspeed}_{ij} + r_{ij} \\
-\beta_{0j} &= \gamma_{00} + \gamma_{01} \textrm{stratio}_j + \mu_{0j} \\
-\beta_{1j} &= \gamma_{10} + \mu_{1j}
-\end{align*}
+\beta_{0j} &= \gamma_{00} + \gamma_{01} \textrm{stratio}_j + u_{0j} \\
+\beta_{1j} &= \gamma_{10} + u_{1j}
+\end{aligned}
 $$
 
-The major difficulty of this representation is that $\textrm{readspeed}_{ij}$ may have variation at the person and school levels. Thus, the main coefficient of interest for this predictor, $\gamma_{10}$, (fixed effect) is an unknown combination of individual and school effects. Here, we also allow for the association of reading speed with reading test performance to vary randomly by school, $\mu_{1j}$.
+The major difficulty of this representation is that $\textrm{readspeed}_{ij}$ may vary at both the student and school levels. Thus, the main coefficient of interest for this predictor, $\gamma_{10}$ (fixed effect), is a confounded mixture of individual and school effects. Here we also allow the association of reading speed with reading test performance to vary randomly by school ($u_{1j}$).
 
-As mentioned above, to handle the problem of $\textrm{readspeed}$ potentially having variation at L1 and L2, we apply the L1 centering + L2 means approach.
-
-The notation for the school-centered reading speed is:
+To disaggregate L1 and L2 variation, we apply the **L1 cluster-mean centering + L2 cluster-means** approach. Denote the school-centered reading speed by:
 
 $$
-\dot{\textrm{readspeed}_{ij}} = \textrm{readspeed}_{ij} - \bar{\textrm{readspeed}_{j}}
+\widetilde{\textrm{readspeed}}_{ij} = \textrm{readspeed}_{ij} - \overline{\textrm{readspeed}}_{j}
 $$
 
-That is, we subtract the school mean reading speed, $\bar{\textrm{readspeed}_{j}}$, from each student in that school.
-
-We then introduce both of these new variables into the model:
+That is, we subtract the school mean reading speed, $\overline{\textrm{readspeed}}_{j}$, from each student in that school. We then introduce both new variables into the model:
 
 $$
-\begin{align*}
-\textrm{readtest}_{ij} &= \beta_{0j} + \beta_{1j} \dot{\textrm{readspeed}_{ij}} + r_{ij} \\
-\beta_{0j} &= \gamma_{00} + \gamma_{01} \textrm{stratio}_j + \gamma_{02} \bar{\textrm{readspeed}_{j}} + \mu_{0j} \\
-\beta_{1j} &= \gamma_{10} + \mu_{1j}
-\end{align*}
+\begin{aligned}
+\textrm{readtest}_{ij} &= \beta_{0j} + \beta_{1j} \widetilde{\textrm{readspeed}}_{ij} + r_{ij} \\
+\beta_{0j} &= \gamma_{00} + \gamma_{01} \textrm{stratio}_j + \gamma_{02} \overline{\textrm{readspeed}}_{j} + u_{0j} \\
+\beta_{1j} &= \gamma_{10} + u_{1j}
+\end{aligned}
 $$
 
-Thus, the school-average reading speed predicts school-level variation in test performance, whereas
-school-deviated individual variation predicts the association of individual reading speed on performance.
+Thus, school-average reading speed ($\gamma_{02}$) predicts school-level variation in test performance (the *total between-cluster effect*), whereas school-centered individual variation ($\gamma_{10}$) captures the within-school association of individual reading speed with performance. (Note that if one instead kept raw or grand-mean-centered $\textrm{readspeed}_{ij}$ at L1 alongside $\overline{\textrm{readspeed}}_{j}$ at L2, then $\gamma_{02}$ would represent the *contextual effect*, $\beta_c = \gamma_{B} - \gamma_{W}$: the difference between the between-cluster and within-cluster slopes.)
 
-This is perhaps more evident in the combined equation:
+This disaggregation is especially clear in the combined equation:
 
 $$
-\textrm{readtest}_{ij} = ( \gamma_{00} + \gamma_{01} \textrm{stratio}_j +
-\gamma_{02} \bar{\textrm{readspeed}_{j}} +
-\gamma_{10} \dot{\textrm{readspeed}_{ij}} ) + \\
-( r_{ij} + \mu_{0j} + \mu_{1j} \dot{\textrm{readspeed}_{ij}} )
+\begin{aligned}
+\textrm{readtest}_{ij} = &\left( \gamma_{00} + \gamma_{01} \textrm{stratio}_j +
+\gamma_{02} \overline{\textrm{readspeed}}_{j} +
+\gamma_{10} \widetilde{\textrm{readspeed}}_{ij} \right) \\
+&+ \left( r_{ij} + u_{0j} + u_{1j} \widetilde{\textrm{readspeed}}_{ij} \right)
+\end{aligned}
 $$
-Note how $\textrm{readspeed}$ enters the model in two ways (individual and school level). As in previous examples, the fixed effects are denoted in the first set of parentheses, and the random effects in the second.
+
+Note how `readspeed` enters the model at both levels (individual and school). Fixed effects appear in the first set of parentheses, and random effects appear in the second.
 
 # Multilevel SEM (MSEM) overview
 
-Okay, so we've got our head around standard multilevel models. Where does SEM enter the picture? In multilevel SEM, we use a latent variable approach to parcellate variation between and within clusters, rather than applying a cluster-based centering approach. This is the intuition:
+Where does SEM enter the picture? In multilevel SEM, we decompose an observed L1 variable into orthogonal latent within-cluster and between-cluster components rather than relying on observed cluster means:
+
+$$
+\boldsymbol{Y}_{ij} = \boldsymbol{Y}_{Bj} + \boldsymbol{Y}_{Wij}, \qquad \boldsymbol{\Sigma}_T = \boldsymbol{\Sigma}_B + \boldsymbol{\Sigma}_W
+$$
+
+Here is the graphical intuition:
 
 ![](multilevelsem_variance.png)
 
 In this representation, we view the observed variables as jointly caused by within- and between-cluster variation as latent variables.
 
-Importantly, this framework also allows for the specification of random slopes such that within-person/cluster variation in the strength of an association between two variables can *itself* be a latent variable at the between-person level. For example, does the within-person association of reading speed with performance depend on student:teacher ratio? Said differently, does student:teacher ratio moderate the relationship between reading speed and performance? This is the multilevel SEM equivalent of *cross-level interaction* in MLM. Our graphical notation is as follows:
+Importantly, this framework also allows for random slopes such that cluster-to-cluster variation in the strength of a within-cluster association is *itself* a latent variable at the between-cluster level. For example, does the within-school association of reading speed with performance depend on student:teacher ratio? Said differently, does `stratio` moderate the relationship between reading speed and performance? This is the MSEM equivalent of a *cross-level interaction* in MLM:
 
 ![](school_msem.png)
 
-So far, however, the expression of multilevel data in a SEM framework has not revealed any new capabilities beyond standard MLM. Why would one consider multilevel SEM? First, some people find it easier to conceptualize of multilevel data structures and models within the SEM framework where we are used to path diagrams. Second, as in other non-multilevel analyses such as mediation, multilevel SEM offers the ability to test hypotheses involving several variables and paths. For an excellent introduction to the value of SEM for testing multilevel mediation, see Preacher, Zyphur, and Zhang (2010), *Psychological Methods*. Third, multilevel SEM allows us to test hypotheses involving *latent* variables, which are hard to implement in standard MLM. In particular, we can consider measurement models in which the covariation among a set of indicators is thought to reflect a latent variable. Fourth, the approach of cluster-mean centering introduces a potential bias in the between-group variance. In particular, having few level 1 observations and a low intraclass correlation will bias estimates of between-cluster effects (Lüdtke et al., 2008). This is especially problematic in cross-level mediation, where it is essential to treat the L1 portion of variance as a latent variable to recover unbiased parameters (Asparouhov & Muthén, 2006). In short, the latent decomposition of within-between in MSEM tends to provide better estimates than the centering method in MLM.
+Why consider multilevel SEM beyond standard MLM?
+
+1. **Conceptual clarity:** Many researchers find it easier to conceptualize complex multilevel structures via path diagrams.
+2. **Multivariate & mediation models:** MSEM naturally handles multiple outcomes, mediators, and indirect paths across levels (see Preacher, Zyphur, & Zhang, 2010, *Psychological Methods*).
+3. **Multilevel latent variables:** MSEM supports full measurement models (CFAs and structural paths among latent factors) at both the within and between levels, which are difficult to specify in standard MLM.
+4. **Unbiased between-cluster effects (latent decomposition):** Observed cluster means $\bar{X}_{\cdot j}$ are imperfect, noisy estimates of true cluster means whenever cluster sizes $n_j$ or intraclass correlations ($\text{ICC}$) are modest. Specifically, the reliability of an observed cluster mean is:
+   $$\text{Rel}(\bar{X}_{\cdot j}) = \frac{n_j \cdot \text{ICC}}{1 + (n_j - 1)\,\text{ICC}}$$
+   Using manifest cluster means as L2 predictors attenuates between-cluster slopes and conflates within- and between-level effects (Lüdtke et al., 2008). By treating the **L2 (between-cluster)** component of an L1 predictor as a latent variable, MSEM corrects for sampling error in the cluster means and recovers unbiased between-cluster and cross-level mediation estimates (Asparouhov & Muthén, 2006; Preacher et al., 2010).
 
 ## Sampling perspective
 
-In MSEM, we have the option of whether to approach clustering from a (population) sampling perspective or a multilevel perspective. The sampling perspective is more typical in epidemiological or demographically representative studies in which we use stratified random sampling to cover the population of interest. This often involves computing sampling weights in which we might try to weight each set of observations so that the overall sample matches the composition of the population. For example, if we undersample African-American males, but wish to include them in the population to which we generalize, we might overweight those observations accordingly so that the parameters are more representative of the general population.
+In MSEM, we can approach clustering from either a (population) sampling perspective or a multilevel perspective. The sampling perspective is typical in epidemiological or demographically representative surveys using stratified or clustered random sampling. This often involves sampling weights so that parameter estimates generalize to the target population (e.g., reweighting oversampled vs. undersampled states when estimating national depression prevalence).
 
-This problem also occurs in situations where individuals are nested in neighborhoods, cities, or states, but we wish to generalize to the overall population (e.g., adults in the USA). Again, we might reweight observations in the estimation in order to estimate a model that is representative of the population of interest. Thus, if we oversample Colorado and undersample Idaho, reweighting could help us recover unbiased parameters that correct for this problem.
-
-According to the sampling perspective, clustering is an important feature of the data, but primarily because we wish to 'uncluster' the data in a representative fashion. That is, we are not interested in whether Colorado or Idaho has higher prevalence rates of depression, but instead we wish to estimate the prevalence of depression in the USA, accounting for the design of the epidemiological survey. If any/all of these questions pertain to your dataset or interest, see the `lavaan.survey` package, which is an add-on to `lavaan` that provides the functionality to handling design weights, clustering, and stratification. For example, we might wish to remove the effect of interviewer on prevalence estimates, rather than examine within-interviewer versus between-interviewer predictors. This could be done by setting up a `svydesign` object in which we account for clustering by interviewer.
-
-FYI, the sampling perspective on clustered data is implements in Mplus using the `TYPE=COMPLEX` specification in the `ANALYSIS` section.
+Under the sampling perspective, clustering is treated as a nuisance feature that must be accounted for in standard errors and weights rather than decomposed into substantive L1 and L2 models. In Mplus, this design-based approach is implemented using `TYPE = COMPLEX` in the `ANALYSIS` section. In R, `lavaan::sem()` supports cluster-robust standard errors (`cluster = ...`) and sampling weights (`sampling.weights = ...`); the older add-on `lavaan.survey` package (now archived on CRAN) also interfaced with `survey::svydesign` objects for handling complex stratification and weights.
 
 ## Multilevel perspective
 
-By contrast, the multilevel perspective on clustered data is that we are specifically interested in parcelling variance at each level of the data structure so that we could examine predictors that explain variance at each level. For example, some researchers in our department (e.g., Dever Carney and Louis Castonguay) are interested in what are the client (L1), therapist (L2), and center/clinic (L3) factors that predict treatment outcomes in psychotherapy. As we talked about above, if a predictor exists at a lower level of the hierarchy (e.g., L1), it may nevertheless have systematic variance at higher levels. Thus, a client factor such as perceived therapeutic alliance may explain client-specific outcomes (L1), but alliance may also vary at the therapist level such that the clients of some therapists (L2) rate alliance higher, on average, relative to other therapists. Thus, even though we view alliance as the experience of a *client*, therapist-average alliance may explain why clients of some therapists do better than others. This is why the disaggregation approach mentioned above is crucial to resolving such questions: within-cluster centering, inclusion of cluster means.
+By contrast, under the multilevel perspective we are substantively interested in partitioning variance at each level of the hierarchy so we can examine predictors at each level. For example, in psychotherapy research, client (L1), therapist (L2), and clinic (L3) factors may all predict treatment outcomes. A variable measured at the client level (such as perceived therapeutic alliance) can vary both within therapists (client-specific alliance) and between therapists (some therapists foster stronger average alliance across their caseload). Disaggregating those variance components—either via manifest centering or MSEM latent decomposition—allows us to test both processes separately.
 
-In MSEM, we have the option of using the conventional centering strategy or use latent decomposition (as mentioned above) to disaggregate variance for a lower-level variable at each level.
-
-In Mplus, we use `TYPE=TWOLEVEL` or `TYPE=THREELEVEL` in the `ANALYSIS` section to specify a multilevel model.
+In Mplus, we use `TYPE = TWOLEVEL` or `TYPE = THREELEVEL` in the `ANALYSIS` section to specify a multilevel model.
 
 # Multilevel SEM specification
 
-The formal specification of multilevel SEM (Muthén & Asparouhov, 2008) is:
+Building on the additive decomposition $\boldsymbol{Y}_{ij} = \boldsymbol{Y}_{Bj} + \boldsymbol{Y}_{Wij}$, the general multilevel SEM measurement equation of Muthén & Asparouhov (2008) is:
 
 $$
-\boldsymbol{Y}_{ij} = \boldsymbol{\nu_j} + \boldsymbol{\Lambda}_j\boldsymbol{\eta}_{ij} + \boldsymbol{K_j}\boldsymbol{X}_{ij} + \boldsymbol{\varepsilon}_{ij}
+\boldsymbol{Y}_{ij} = \boldsymbol{\nu}_j + \boldsymbol{\Lambda}_j \boldsymbol{\eta}_{ij} + \boldsymbol{K}_j \boldsymbol{X}_{ij} + \boldsymbol{\varepsilon}_{ij}
 $$
 
-As in non-multilevel SEM, $\boldsymbol{\nu}_j$ captures the intercepts of the variables, but allowing these to vary by cluster. And as usual, we have factor loadings ($\boldsymbol{\Lambda}_j$), factor scores (\boldsymbol{\eta}_{ij}), and the influence of exogenous covariates $\boldsymbol{X}_{ij}$. The important point is that all of these can potentially vary by cluster. I'll spare you the details on how MSEM parcels the structural and measurement models at the within and between levels... But the MSEM can be estimated using maximum likelihood in the typical fashion, with variance being assigned to the appropriate level by latent variable estimation.
+As in single-level SEM, $\boldsymbol{\nu}_j$ contains item intercepts (now allowed to vary across clusters $j$), $\boldsymbol{\Lambda}_j$ contains factor loadings, $\boldsymbol{\eta}_{ij}$ contains the latent variables (factor scores), $\boldsymbol{K}_j$ contains direct regression slopes of observed exogenous covariates $\boldsymbol{X}_{ij}$ on $\boldsymbol{Y}_{ij}$, and $\boldsymbol{\varepsilon}_{ij}$ contains indicator residuals. Crucially, intercepts, loadings, and structural slopes can vary across clusters as between-level random effects, and the entire system can be estimated via maximum likelihood (or Bayesian MCMC when random loadings or latent within-level predictors of random slopes are required).
 
 # A bit about Mplus MSEM syntax
 
-Unlike `lavaan`, which is a package for `R` that follows most `R` conventions, Mplus is a standalone program that has its own syntax. Although Mplus cannot compete with the all-purpose functionality of `R` for data management and visualization, Mplus has developed a host of useful features for manipulating data, such as within-cluster centering or computing interaction terms.
+Unlike `lavaan`, which is an R package following R conventions, Mplus is a standalone program with its own syntax. The basic paradigm consists of three parts: data (`.dat`, tab- or space-separated with no column headers), model syntax (`.inp`), and text output (`.out`). Key Mplus operators are:
 
-The basic paradigm of Mplus is that a model consists of three parts: data, model syntax, and model output. By convention, the raw data are provided as a tab-separated file with no column headers, typically using the extension .dat. The Mplus model syntax has its own conventions, such as the use of `ON` to denote the regression of `Y ON X`. Likewise, `WITH` denotes the undirected (residual) association of `X WITH Y`. And factors are specified using `BY`, as in 'measured by': `F1 BY X1 X2 X3`. Mplus syntax also has major sections that define important components of the model, such as the estimator, what data are categorical, what additional outputs to provide, and so on.
+- `Y ON X` — regression (`Y ~ X` in `lavaan`)
+- `X WITH Y` — undirected covariance or residual covariance (`X ~~ Y`)
+- `F1 BY X1 X2 X3` — factor loadings (`F1 =~ X1 + X2 + X3`)
 
-By convention, Mplus syntax files are stored as text with the extension .inp. And the output provided by Mplus is also text, stored as .out. There is an impressive array of information in the output file, but its storage as text makes it time-intensive to sift through each section. This is where the `readModels()` command from `MplusAutomation` can help index a number of output files by storing the information in R-friendly data structures such as lists and data.frames.
+The `readModels()` function in `MplusAutomation` parses `.out` files into R lists and data frames. In multilevel models, the `VARIABLE` section controls how each variable's variance is partitioned:
 
-## WITHIN
-
-If a variable is specified as `WITHIN` in the `VARIABLE` section, then it is assumed to vary *only* within clusters and to have no between component. In the latent decomposition, the between component of the variable is zero. Thus, this statement is used when 1) the variable varies at the within-cluster level, and 2) we wish to assign the totality of its variance at the within-cluster level, assuming that there is no between component.
-
-## BETWEEN
-
-If a variable is specified as `BETWEEN` in the `VARIABLE` section, it is a cluster-level variable that has no variation within-cluster. These are typically called L2 variables. For example, student:teacher ratio would be a `BETWEEN` variable if we are examining students nested in schools.
-
-## Neither WITHIN nor BETWEEN
-
-If we do not specify that a variable is `WITHIN` or `BETWEEN` then Mplus will model its variance at both levels. That is, it will use latent decomposition to parcellate the variance into within- and between-cluster variance. At the between-cluster level, this means we are modeling the random intercept of that variable.
+- **`WITHIN = ...;`**: Variable is assumed to vary *only* within clusters (its between-cluster variance is fixed to zero).
+- **`BETWEEN = ...;`**: Cluster-level (L2) variable with no within-cluster variation (e.g., school student:teacher ratio).
+- **Neither `WITHIN` nor `BETWEEN`**: Mplus models the variable at *both* levels using latent decomposition—partitioning observed variance into latent within-cluster and between-cluster (random intercept) components.
 
 # Getting started with MSEM in Mplus
 
-Let's start with a simple multilevel model that we could fit using conventional MLM software. This is Example 9.1 from the Mplus user's guide.
+Let's start with a simple two-level regression model (Example 9.1 from the Mplus User's Guide).
 
-## Centering approach to disaggregation
+## Centering approach to disaggregation (`ex9.1a`)
 
 ![](ex9.1a_diagram.png)
 
-The dot on the $y$ box denotes a random intercept of y. That is, there is between-cluster variation in the average level of $y$ that can be modeled at the between level. $x$ is the person-centered L1 predictor. $xm$ is the person mean on $x$. $w$ is a cluster-level covariate (i.e., no within variance).
-```
-TITLE:	this is an example of a two-level
+The filled dot on the `y` box denotes a random intercept of `y` (between-cluster variation in the mean of `y` modeled at `%BETWEEN%`). In this example, `x` is declared `WITHIN` and grand-mean centered (`DEFINE: CENTER x (GRANDMEAN)`), `w` is a cluster-level covariate, and `xm` is a second cluster-level variable representing the cluster mean of `x`. *(Note: In the Mplus User's Guide dataset `ex9.1a.dat`, `x` and `xm` were simulated as separate columns rather than `xm` being computed as the exact empirical cluster mean of `x`; their sample correlation is $r = -0.082$.)*
+
+```mplus
+TITLE:  this is an example of a two-level
     regression analysis for a continuous
     dependent variable with a random intercept and an observed covariate
-DATA:	FILE = ex9.1a.dat;
-VARIABLE:	NAMES = y x w xm clus;
+DATA:   FILE = ex9.1a.dat;
+VARIABLE: NAMES = y x w xm clus;
     WITHIN = x;
     BETWEEN = w xm;
     CLUSTER = clus;
-DEFINE:	CENTER x (GRANDMEAN);
-ANALYSIS:	TYPE = TWOLEVEL;
+DEFINE: CENTER x (GRANDMEAN);
+ANALYSIS: TYPE = TWOLEVEL;
+    ESTIMATOR = MLR;
 MODEL:
     %WITHIN%
     y ON x;
     %BETWEEN%
     y ON w xm;
+OUTPUT: STDYX RESIDUAL;
 ```
 
 ```{r}
 ex9.1a <- read.table("ex9.1a.dat", col.names = c("y", "x", "w", "xm", "clus"))
-kable(head(ex9.1a, n=15))
+kable(head(ex9.1a, n = 6))
 
 ex9.1a_mobj <- mplusObject(
-  TITLE="this is an example of a two-level
+  TITLE = "this is an example of a two-level
       regression analysis for a continuous
       dependent variable with a random intercept and an observed covariate",
-  VARIABLE="WITHIN = x;
+  VARIABLE = "WITHIN = x;
       BETWEEN = w xm;
       CLUSTER = clus;",
   DEFINE = "CENTER x (GRANDMEAN);",
@@ -262,63 +352,65 @@ ex9.1a_mobj <- mplusObject(
       y ON x;
       %BETWEEN%
       y ON w xm;",
-  OUTPUT="STDYX RESIDUAL;",
+  OUTPUT = "STDYX RESIDUAL;",
   rdata = ex9.1a
 )
 
 ex9.1a_fit <- fit_mplus_example(ex9.1a_mobj, modelout = "ex9.1a.inp")
-screenreg(ex9.1a_fit$results, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"))
-
-#examine w/i and b/w data structure
-#ex9.1a <- ex9.1a %>% group_by(clus) %>% mutate(xm_mine=mean(x), xwi=x - xm_mine)
-#round(cor(ex9.1), 3)
+mplus_param_table(ex9.1a_fit, type = "unstandardized", caption = "ex9.1a: Mplus two-level regression (observed covariates)")
 ```
 
-Let's compare that to the `lmer` function in `R`:
+Let's compare that to `lmer()` in R, applying the same grand-mean centering to `x` and ML (`REML = FALSE`):
 
 ```{r}
-ex9.1a_lmer <- lmer(y ~ x + w + xm + (1 | clus), ex9.1a, REML=FALSE)
-summary(ex9.1a_lmer)
+ex9.1a_lmer <- lmer(y ~ I(x - mean(x)) + w + xm + (1 | clus), ex9.1a, REML = FALSE)
+kable(coef(summary(ex9.1a_lmer)), digits = 3, caption = "ex9.1a: lme4 fixed effects (ML)")
+kable(as.data.frame(VarCorr(ex9.1a_lmer))[, c("grp", "vcov", "sdcor")],
+      digits = 3, row.names = FALSE, caption = "ex9.1a: lme4 variance components")
 ```
 
-You can see that the results are essentially identical.
+Every fixed effect (`Intercept = 1.991`, `x = 0.724`, `w = 0.570`, `xm = 0.976`) and variance component (`Between = 0.570`, `Within = 1.022`) matches Mplus to three decimal places (with minor SE differences because Mplus used sandwich-robust `MLR` SEs).
 
-## Latent decomposition approach to disaggregation
+## Latent decomposition approach to disaggregation (`ex9.1b`)
 
-Unlike MLM, MSEM also offers the potential to consider variation in an observed variable as joint function of within- and between-cluster latent components. Let's re-run this analysis, using the decomposition approach.
+Unlike standard MLM, MSEM can treat an observed L1 predictor `x` as a joint function of latent within- and between-cluster components simply by *not* listing `x` on `WITHIN =` or `BETWEEN =`. Below is Example 9.1b (using a separate simulated dataset `ex9.1b.dat` with columns `y, x, w, clus`):
 
 ![](ex9.1b_diagram.png)
 
-```
-TITLE:	this is an example of a two-level
+```mplus
+TITLE:  this is an example of a two-level
     regression analysis for a continuous
     dependent variable with a random intercept and a latent covariate
-DATA:	FILE = ex9.1b.dat;
-VARIABLE:	NAMES = y x w clus;
+DATA:   FILE = ex9.1b.dat;
+VARIABLE: NAMES = y x w clus;
     BETWEEN = w;
     CLUSTER = clus;
 DEFINE: CENTER x (GRANDMEAN);
-ANALYSIS:	TYPE = TWOLEVEL;
+ANALYSIS: TYPE = TWOLEVEL;
+    ESTIMATOR = MLR;
 MODEL:
     %WITHIN%
     y ON x (gamma10);
     %BETWEEN%
     y ON w
-    x (gamma01);
+         x (gamma01);
 MODEL CONSTRAINT:
     NEW(betac);
     betac = gamma01 - gamma10;
+OUTPUT: STDYX RESIDUAL;
 ```
+
+*(Note: The saved teaching run `ex9.1b.out` omits the `MODEL CONSTRAINT` block, so we compute the contextual effect $\hat{\beta}_c = \hat{\gamma}_{01} - \hat{\gamma}_{10}$ directly from the estimated slopes below.)*
 
 ```{r}
 ex9.1b <- read.table("ex9.1b.dat", col.names = c("y", "x", "w", "clus"))
-kable(head(ex9.1b, n=15))
+kable(head(ex9.1b, n = 6))
 
 ex9.1b_mobj <- mplusObject(
-  TITLE="this is an example of a two-level
+  TITLE = "this is an example of a two-level
       regression analysis for a continuous
       dependent variable with a random intercept and a latent covariate",
-  VARIABLE="BETWEEN = w;
+  VARIABLE = "BETWEEN = w;
       CLUSTER = clus;",
   DEFINE = "CENTER x (GRANDMEAN);",
   ANALYSIS = "TYPE = TWOLEVEL;
@@ -329,32 +421,38 @@ ex9.1b_mobj <- mplusObject(
       %BETWEEN%
         y ON w
              x (gamma01);",
-  OUTPUT="STDYX RESIDUAL;",
+  OUTPUT = "STDYX RESIDUAL;",
   rdata = ex9.1b
 )
 
 ex9.1b_fit <- fit_mplus_example(ex9.1b_mobj, modelout = "ex9.1b.inp")
-screenreg(ex9.1b_fit$results, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"))
-#ex9.1 <- ex9.1 %>% group_by(clus) %>% mutate(xm_mine=mean(x), xwi=x - xm_mine)
-#ex9.1 %>% group_by(clus) %>%
-
+mplus_param_table(ex9.1b_fit, type = "unstandardized", caption = "ex9.1b: Mplus two-level regression (latent decomposition of x)")
 ```
 
-## Random slopes in MSEM
+Here, the within-cluster slope of `y` on `x` is $\hat{\gamma}_{10} = 0.780$ ($p < .001$) and the between-cluster slope is $\hat{\gamma}_{01} = 1.188$ ($p < .001$). The implied **contextual effect**—the additional expected difference in `y` for two individuals with the same individual `x` who belong to clusters differing by 1 unit in cluster-mean `x`—is $\hat{\beta}_c = 1.188 - 0.780 = 0.408$.
 
-As in standard MLM, we might expect there to be between-person variation in the strength of an association. For example, are there meaningful interindividual differences in the rate of change in age-related declines in memory? In MSEM, we need to specify these random slopes as latent variables that vary at L2.
+Note also that `ex9.1a` (`AICc = 3063.96`) and `ex9.1b` (`AICc = 5955.26`) are **not comparable via log-likelihood or AIC/BIC** for two reasons: they use different datasets, and even on the same dataset, leaving `x` unmentioned on `WITHIN` causes Mplus to bring `x` into the joint multivariate likelihood of $(y, x)$ rather than conditioning on `x`.
 
-Here is example 9.2 from the users guide using the within-between latent disaggregation for $x$, an L1 predictor.
+## Random slopes in MSEM (`ex9.2c`)
 
-```
-TITLE:	this is an example of a two-level
+As in standard MLM, the strength of a within-cluster association can vary across clusters (e.g., individual differences in the rate of age-related memory decline). In MSEM, we define a random slope `s | y ON x;` at `%WITHIN%`, which becomes a between-level latent variable `s` that can be predicted by L2 covariates (`s ON w x`) and correlated with the random intercept (`y WITH s`).
+
+::: {.callout-warning}
+## Important Mplus caveat for random slopes under `MLR`
+In `ex9.2c` below, `ESTIMATOR = MLR` is paired with `TYPE = TWOLEVEL RANDOM`. As Mplus warns explicitly in `ex9.2c.out`, under `MLR` the predictor in `s | y ON x` refers to the **whole observed `x`**—*not* its latent within-cluster component! To use a true latent within-level predictor inside a random slope in Mplus, you must use `ESTIMATOR = BAYES` (or manually cluster-mean center `x` if staying with `MLR`). Furthermore, `STDYX` and `RESIDUAL` are unavailable for `TYPE = TWOLEVEL RANDOM` under `MLR` (Mplus ignores them), and numerical integration yields no overall $\chi^2$/CFI/SRMR—only log-likelihood and information criteria (`AICc`, `BIC`).
+:::
+
+```mplus
+TITLE:  this is an example of a two-level
     regression analysis for a continuous
     dependent variable with a random slope and a latent covariate
 DATA:   FILE = ex9.2c.dat;
-VARIABLE:	NAMES = y x w clus;
+VARIABLE: NAMES = y x w clus;
     BETWEEN = w;
     CLUSTER = clus;
-ANALYSIS:	TYPE = TWOLEVEL RANDOM;
+DEFINE: CENTER x (GRANDMEAN);
+ANALYSIS: TYPE = TWOLEVEL RANDOM;
+    ESTIMATOR = MLR;
 MODEL:
     %WITHIN%
     s | y ON x;
@@ -365,13 +463,13 @@ MODEL:
 
 ```{r}
 ex9.2c <- read.table("ex9.2c.dat", col.names = c("y", "x", "w", "clus"))
-kable(head(ex9.2c, n=15))
+kable(head(ex9.2c, n = 6))
 
 ex9.2c_mobj <- mplusObject(
-  TITLE="this is an example of a two-level
+  TITLE = "this is an example of a two-level
     regression analysis for a continuous
     dependent variable with a random slope and a latent covariate",
-  VARIABLE="BETWEEN = w;
+  VARIABLE = "BETWEEN = w;
       CLUSTER = clus;",
   DEFINE = "CENTER x (GRANDMEAN);",
   ANALYSIS = "TYPE = TWOLEVEL RANDOM;
@@ -382,30 +480,35 @@ ex9.2c_mobj <- mplusObject(
       %BETWEEN%
         y s ON w x;
         y WITH s;",
-  OUTPUT="STDYX RESIDUAL;",
+  OUTPUT = "STDYX RESIDUAL;",
   rdata = ex9.2c
 )
 
 ex9.2c_fit <- fit_mplus_example(ex9.2c_mobj, modelout = "ex9.2c.inp")
-screenreg(ex9.2c_fit$results, single.row=TRUE, summaries = c("AICC"))
-
+mplus_param_table(ex9.2c_fit, type = "unstandardized", caption = "ex9.2c: Two-level random slope model (MLR)")
 ```
 
+Interpreting the key estimates: the average slope of `y` on `x` (at `w = 0, x_B = 0`) is `Intercepts S = 0.987` ($p < .001$) with substantial unexplained slope variance (`Residual.Variances S = 0.368`, $p < .001$). There is a significant **cross-level interaction** (`S.ON W = 0.569`, $p < .001$): clusters higher on `w` exhibit steeper within-cluster slopes of `y` on `x`. Clusters with higher random intercepts also tend to have steeper slopes (`Y.WITH S = 0.233`, $p < .001$).
 
 # Hox Family IQ MSEM example
 
-These data are from Joop Hox's multilevel book. The basic structure is that we have six intelligence measures for 400 children from 60 families. Thus, we have children nested within families. If intelligence has a genetic or heritable component, the between-family differences may be of particular interest. The measures are word list, cards, matrices, figures, animals, and occupations.
-One possibility is that the intelligence tests all form a single *g* factor at the between-family level such that some families have higher average scores on intelligence measures than others. Another possibility is that the subscales form two factor: numeric (word list, cards, matrices) versus perceptual (figures, animals, occupations) intelligence.
+These data are from Joop Hox's multilevel modeling textbook (Chapter 14): six intelligence subtests (`wordlist`, `cards`, `matrices`, `figures`, `animals`, `occupats`) measured in $N = 400$ children nested within $J = 60$ families.
 
-As in the case of standard MLM, in MSEM, we often wish to examine the amount of variation at each level in an unconditional model. For SEM purposes, examining the independence and saturated models is informative. As we've talked about in standard SEM, the independence model gives us a worst case fit where we do not permit item covariation. And the saturated model gives us perfect fit without any parsimony or prediction. This is true of MSEM as well, but we can examine the spectrum between independence and saturated at both the within and between levels.
+Substantively, if intelligence has a shared familial/heritable component, between-family differences may follow a single general *g* factor, whereas within-family differences among siblings may differentiate into two factors: **Numeric/Verbal** (`wordlist`, `cards`, `matrices`) versus **Perceptual** (`figures`, `animals`, `occupats`) intelligence. Notice that testing whether the same factor structure holds at both levels—**cross-level isomorphism** (and, more strongly, **cross-level metric invariance**, $\boldsymbol{\Lambda}_W = \boldsymbol{\Lambda}_B$)—is a central question in multilevel CFA.
 
-## Independence model
+### Hox's stepwise level-specific strategy
 
-To get a sense of whether there is structured variance in IQ due to family, we can estimate an independence model for the data in which the IQ variables are assumed to be unrelated at both the within- and between-family levels. This gives us a benchmark for variation at these levels.
+Following Hox (and Ryu & West, 2009, on **level-specific fit evaluation**), a clean workflow for multilevel CFA is:
 
-Here is the raw Mplus syntax
+1. Fit the **independence** (`mfit1`) and **saturated** (`mfit2`) benchmarks to quantify ICCs and baseline fit.
+2. **Saturate one level while testing factor models at the other** (`mfit4`: saturated within, 1-factor between; `mfit5`: 2-factor within, saturated between) so misfit can be localized unambiguously via `SRMR (W)` and `SRMR (B)`.
+3. Combine the best-supported within and between structures (`mfit6`: 2-factor within, 1-factor between) and verify against alternative null/independence benchmarks (`mfit7`–`mfit11b`).
 
-```
+## Independence model and ICCs (`hox_m1`)
+
+We begin with an independence model where all six subtests are uncorrelated at both levels, giving a clean baseline of within- and between-family variances and intraclass correlations (ICCs):
+
+```mplus
 TITLE:  Within independence; Between independence;
 DATA: FILE IS "FamIQData.dat";
 VARIABLE: NAMES ARE
@@ -420,10 +523,8 @@ MODEL:
 OUTPUT: STDYX SAMPSTAT;
 ```
 
-Note that I've printed out the unstandardized estimates here to give a sense of variation in each variable in the original unit. Otherwise, we'd see variances of 1.0 at both levels for the standardized estimates. For other models, however, I primarily report completely standardized effects (std.all in lavaan terms) for interpretability.
-
 ```{r}
-#import data from spss
+# import data from SPSS
 hoxdata <- haven::read_spss("FamIQData.sav")
 
 mobj1 <- mplusObject(
@@ -435,39 +536,31 @@ mobj1 <- mplusObject(
   MODEL = "%WITHIN%
     %BETWEEN%",
   OUTPUT = "STDYX SAMPSTAT;",
-  rdata=hoxdata
+  rdata = hoxdata
 )
 mfit1 <- fit_mplus_example(mobj1, modelout = "hox_m1.inp")
 
-screenreg(mfit1$results, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"))
+# Extract within/between variances and compute ICCs
+p1 <- mfit1$results$parameters$unstandardized
+v_w <- p1[p1$paramHeader == "Variances" & p1$BetweenWithin == "Within", c("param", "est")]
+v_b <- p1[p1$paramHeader == "Variances" & p1$BetweenWithin == "Between", c("param", "est")]
+icc_tbl <- data.frame(
+  Subtest = v_w$param,
+  `Within Var` = sprintf("%.2f", v_w$est),
+  `Between Var` = sprintf("%.2f", v_b$est),
+  `Total Var` = sprintf("%.2f", v_w$est + v_b$est),
+  ICC = sprintf("%.3f", v_b$est / (v_w$est + v_b$est)),
+  check.names = FALSE
+)
+kable(icc_tbl, align = c("l", "r", "r", "r", "r"), row.names = FALSE,
+      caption = "Hox Family IQ variance decomposition and ICCs (mfit1)")
 ```
 
-## Saturated model
+Every subtest has a large ICC (`0.364` to `0.504`), confirming that 36%–50% of the variance in children's IQ scores lies *between families*—strongly justifying a multilevel model.
 
-At the other end of the spectrum, we could estimate a saturated model for both within- and between-cluster variation.
+## Saturated model (`hox_m2`)
 
-Here is the raw Mplus syntax:
-
-```
-TITLE:  Within saturated, Between saturated;
-DATA: FILE IS "FamIQData.dat";
-VARIABLE: NAMES ARE
- family child wordlist cards matrices figures animals occupats;
-USEVARIABLES ARE wordlist cards matrices figures animals occupats;
-CLUSTER IS family;
-ANALYSIS: TYPE IS TWOLEVEL;
- ESTIMATOR IS MLR;
-MODEL:
- %WITHIN%
-  wordlist cards matrices figures animals occupats WITH
-  wordlist cards matrices figures animals occupats;
- %BETWEEN%
-  wordlist cards matrices figures animals occupats WITH
-  wordlist cards matrices figures animals occupats;
-OUTPUT: STDYX SAMPSTAT;
-```
-
-These are the standardized covariances, aka correlations.
+Next, we fit the fully saturated model (all pairwise covariances free at both `%WITHIN%` and `%BETWEEN%`) to inspect the empirical within- and between-family correlation matrices (`STDYX`):
 
 ```{r}
 mobj2 <- update(
@@ -479,38 +572,35 @@ mobj2 <- update(
         wordlist cards matrices figures animals occupats;
     %BETWEEN%
       wordlist cards matrices figures animals occupats WITH
-        wordlist cards matrices figures animals occupats;")
-
+        wordlist cards matrices figures animals occupats;"
+)
 mfit2 <- fit_mplus_example(mobj2, modelout = "hox_m2.inp")
-screenreg(mfit2, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
+
+# Display standardized within- and between-family correlation matrices
+p2 <- mfit2$results$parameters$stdyx.standardized
+vars <- c("WORDLIST", "CARDS", "MATRICES", "FIGURES", "ANIMALS", "OCCUPATS")
+make_cor_mat <- function(level) {
+  sub <- p2[grepl("\\.WITH$", p2$paramHeader) & p2$BetweenWithin == level, ]
+  mat <- diag(1, length(vars))
+  dimnames(mat) <- list(vars, vars)
+  for (k in seq_len(nrow(sub))) {
+    v1 <- sub("\\.WITH$", "", sub$paramHeader[k])
+    v2 <- sub$param[k]
+    mat[v1, v2] <- mat[v2, v1] <- sub$est[k]
+  }
+  mat
+}
+kable(make_cor_mat("Within"), digits = 3, caption = "mfit2: Within-family standardized correlation matrix (STDYX)")
+kable(make_cor_mat("Between"), digits = 3, caption = "mfit2: Between-family standardized correlation matrix (STDYX)")
 ```
 
-## One-factor between-family, one-factor within-family
+Look at the contrast between the two correlation matrices: **between families**, all six subtests correlate very strongly (`0.81`–`0.92`), suggesting a single general factor; **within families**, correlations split cleanly into two tight clusters (`wordlist`/`cards`/`matrices` around `0.60`–`0.63` and `figures`/`animals`/`occupats` around `0.60`–`0.63`, with cross-cluster correlations of only `0.18`–`0.30`).
 
-What about a simple/parsimonious model in which we assume a one-factor structure at the within and between levels?
+## One-factor between, one-factor within (`hox_m3`)
+
+What happens if we impose a single factor at both levels?
 
 ![](hox_msem_onefac_both.png)
-
-```
-TITLE:  Within one factor; Between one factor;
-DATA: FILE IS "FamIQData.dat";
-VARIABLE: NAMES ARE
- family child wordlist cards matrices figures animals occupats;
-USEVARIABLES ARE wordlist cards matrices figures animals occupats;
-CLUSTER IS family;
-ANALYSIS: TYPE IS TWOLEVEL;
- ESTIMATOR IS MLR;
-MODEL:
- %WITHIN%
-  gen_wi BY wordlist* cards matrices figures animals occupats;
-  gen_wi@1;
- %BETWEEN%
-  gen_bw BY wordlist* cards matrices figures animals occupats;
-  gen_bw@1;
-OUTPUT: STDYX SAMPSTAT;
-```
-
-Note the Heywood case here: there's a negative residual on the animals variable at the between level. One strategy would be to add `animals@0;` to the between syntax to fix the residual variance to 0, but the case is pretty bad in the sense that the negative variance is significant, not trivially below zero. Given how badly the model fits at the within-person level (see SRMR.Within), I would probably give up on this and move on to other models.
 
 ```{r}
 mobj3 <- update(
@@ -522,219 +612,132 @@ mobj3 <- update(
       gen_wi@1;
     %BETWEEN%
       gen_bw BY wordlist* cards matrices figures animals occupats;
-      gen_bw@1;")
-
+      gen_bw@1;"
+)
 mfit3 <- fit_mplus_example(mobj3, modelout = "hox_m3.inp")
-screenreg(mfit3, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
+mplus_fit_table(list(mfit3), labels = "mfit3: 1-factor W / 1-factor B")
+mplus_param_table(
+  mfit3, type = "unstandardized",
+  keep_headers = c("GEN_BW.BY", "Residual.Variances"),
+  caption = "mfit3: Unstandardized loadings (between) and residual variances showing the Heywood case on ANIMALS"
+)
 ```
 
+Notice two major red flags in `mfit3`:
 
-## One-factor between-family, saturated within-family model
+1. **Severe within-family misfit:** `CFI = 0.782`, `RMSEA = 0.191`, and `SRMR (W) = 0.186` (while `SRMR (B) = 0.051` is reasonable), confirming that a single factor cannot explain within-family sibling covariation.
+2. **Saddle point & Heywood case on `ANIMALS` (between level):** `hox_m3.out` warns both that `THETA IS NOT POSITIVE DEFINITE` (between residual variance for `ANIMALS` is `-0.267`) *and* that **estimation reached a saddle point** (condition number `-0.834`). Because the information matrix failed at the saddle point, the tiny reported SE (`0.008`, $z = -34.21$) is an **estimation artifact**—not trustworthy evidence that the variance is "significantly" negative. Between-level Heywood cases are also common whenever the effective Level-2 sample size is modest (here, only $J = 60$ families).
 
-```
-TITLE:  Within saturated--Between one factor; Table 14.7, p. 308;
-DATA: FILE IS "FamIQData.dat";
-VARIABLE: NAMES ARE
- family child wordlist cards matrices figures animals occupats;
-USEVARIABLES ARE wordlist cards matrices figures animals occupats;
-CLUSTER IS family;
-ANALYSIS: TYPE IS TWOLEVEL;
- ESTIMATOR IS MLR;
-MODEL:
- %WITHIN%
-  wordlist cards matrices figures animals occupats WITH
-  wordlist cards matrices figures animals occupats;
- %BETWEEN%
-  general BY wordlist* cards matrices figures animals occupats;
-  general@1;
-OUTPUT: STDYX SAMPSTAT;
-```
+## Level-specific tests: isolating between vs. within structure (`hox_m4` & `hox_m5`)
+
+To diagnose each level cleanly without contamination from the other (Ryu & West, 2009), we saturate one level while testing a factor model at the other:
 
 ```{r}
+# mfit4: Within saturated, Between 1-factor (Hox Table 14.7, p. 308)
 mobj4 <- update(
   mobj1,
-  TITLE = ~ "W/i saturated; B/w one factor;", # Table 14.7, p. 308
+  TITLE = ~ "W/i saturated; B/w one factor;",
   MODEL = ~ "%WITHIN%
-  wordlist cards matrices figures animals occupats WITH
-  wordlist cards matrices figures animals occupats;
- %BETWEEN%
-  general BY wordlist* cards matrices figures animals occupats;
-  general@1;")
-
+    wordlist cards matrices figures animals occupats WITH
+      wordlist cards matrices figures animals occupats;
+   %BETWEEN%
+    general BY wordlist* cards matrices figures animals occupats;
+    general@1;"
+)
 mfit4 <- fit_mplus_example(mobj4, modelout = "hox_m4.inp")
-screenreg(mfit4, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
-```
 
-## Within two-factor, Between saturated
-
-```
-TITLE: Within two factor--Between saturated;
- Table 14.1, p. 301 & Table 14.7, p. 308;
-DATA: FILE IS "FamIQData.dat";
-VARIABLE: NAMES ARE
- family child wordlist cards matrices figures animals occupats;
-USEVARIABLES ARE wordlist cards matrices figures animals occupats;
-CLUSTER IS family;
-ANALYSIS: TYPE IS TWOLEVEL;
- ESTIMATOR IS MLR;
-MODEL:
- %WITHIN%
-  numeric BY wordlist* cards matrices;
-  percept BY figures* animals occupats;
-  numeric@1 percept@1;
- %BETWEEN%
-  wordlist cards matrices figures animals occupats WITH
-  wordlist cards matrices figures animals occupats;
-OUTPUT: STDYX SAMPSTAT;
-```
-
-```{r}
+# mfit5: Within 2-factor (Numeric, Perceptual), Between saturated (Hox Table 14.1/14.7)
 mobj5 <- update(
   mobj1,
-  TITLE = ~ "Within two factor--Between saturated;", # Table 14.1, p. 301 & Table 14.7, p. 308
+  TITLE = ~ "Within two factor--Between saturated;",
   MODEL = ~ "%WITHIN%
     numeric BY wordlist* cards matrices;
     percept BY figures* animals occupats;
     numeric@1 percept@1;
    %BETWEEN%
     wordlist cards matrices figures animals occupats WITH
-    wordlist cards matrices figures animals occupats;")
-
+      wordlist cards matrices figures animals occupats;"
+)
 mfit5 <- fit_mplus_example(mobj5, modelout = "hox_m5.inp")
-screenreg(mfit5, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
+
+mplus_fit_table(
+  list(mfit2, mfit4, mfit5),
+  labels = c("mfit2: Saturated W / Saturated B",
+             "mfit4: Saturated W / 1-factor B",
+             "mfit5: 2-factor W / Saturated B")
+)
 ```
 
-Detailed comparison of within two-factor model against saturated model, including nested chi-square test.
+Both level-specific models fit remarkably well (`CFI = 1.000`, `RMSEA = 0.000`, `SRMR < 0.025` at both levels). We can formally compare the nested within two-factor model (`mfit5`) against the fully saturated model (`mfit2`) using the MLR Satorra–Bentler scaled chi-square difference test:
+
 ```{r}
-compareModels(mfit2$results, mfit5$results, diffTest = TRUE)
+lrt_25 <- mplus_mlr_lrt(mfit5, mfit2, labels = c("mfit5 (2-factor W / Sat B)", "mfit2 (Sat W / Sat B)"))
+kable(lrt_25$table, align = c("l", rep("r", 5)), row.names = FALSE,
+      caption = "MLR scaled likelihood ratio comparison: mfit5 vs. mfit2")
 ```
 
-## Within two-factor, between one-factor
+The scaled chi-square difference test is non-significant ($\Delta\chi^2_{\text{SB}}(`r lrt_25$df`) = `r sprintf("%.2f", lrt_25$TRd)`$, $p = `r sprintf("%.3f", lrt_25$p)`$), confirming that the two-factor within-family structure reproduces the within-family covariance matrix without significant loss of fit.
+
+## Winning substantive model: Within 2-factor, Between 1-factor (`hox_m6`)
+
+Combining the two level-specific findings yields a **non-isomorphic** multilevel factor model: two correlated factors (`numeric` and `percept`) within families, and a single general *g* factor (`general`) between families.
 
 ![](hox_msem_onefacbw_twofacwi.png)
-
-```
-TITLE: Within two factor; Between one factor;
-DATA: FILE IS "FamIQData.dat";
-VARIABLE: NAMES ARE
- family child wordlist cards matrices figures animals occupats;
-USEVARIABLES ARE wordlist cards matrices figures animals occupats;
-CLUSTER IS family;
-ANALYSIS: TYPE IS TWOLEVEL;
- ESTIMATOR IS MLR;
-MODEL:
- %WITHIN%
-  numeric BY wordlist* cards matrices;
-  percept BY figures* animals occupats;
-  numeric@1 percept@1;
- %BETWEEN%
-  general BY wordlist* cards matrices figures animals occupats;
-  general@1;
-OUTPUT: STDYX SAMPSTAT;
-```
 
 ```{r}
 mobj6 <- update(
   mobj1,
   TITLE = ~ "W/i two factor; B/w one factor;",
-  MODEL = ~ " %WITHIN%
-    numeric BY wordlist* cards matrices;
-    percept BY figures* animals occupats;
-    numeric@1 percept@1;
-   %BETWEEN%
-    general BY wordlist* cards matrices figures animals occupats;
-    general@1;")
-
+  MODEL = ~ "
+    %WITHIN%
+      numeric BY wordlist* cards matrices;
+      percept BY figures* animals occupats;
+      numeric@1 percept@1;
+    %BETWEEN%
+      general BY wordlist* cards matrices figures animals occupats;
+      general@1;"
+)
 mfit6 <- fit_mplus_example(mobj6, modelout = "hox_m6.inp")
-screenreg(mfit6, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
+mplus_fit_table(list(mfit6), labels = "mfit6: 2-factor W / 1-factor B")
+mplus_param_table(
+  mfit6, type = "stdyx.standardized",
+  keep_headers = c("NUMERIC.BY", "PERCEPT.BY", "PERCEPT.WITH", "GENERAL.BY", "Residual.Variances"),
+  caption = "mfit6: Completely standardized (STDYX) parameter estimates"
+)
 ```
 
-## Within saturated, between independence
+This model fits the data excellently ($\chi^2(17) = 12.12, p = .793$, `CFI = 1.000`, `RMSEA = 0.000`, `SRMR (W) = 0.022`, `SRMR (B) = 0.018`) with zero Heywood cases. Within families, the Numeric and Perceptual factors load cleanly (`0.77`–`0.82`) and correlate moderately ($r = 0.376$); between families, all six subtests load strongly (`0.89`–`0.97`) on a single general factor. Note what this non-isomorphic structure means substantively: because the factor structures differ across levels (2 factors within vs. 1 factor between), **cross-level metric invariance ($\boldsymbol{\Lambda}_W = \boldsymbol{\Lambda}_B$) does not hold**, and the latent constructs carry distinct meanings at the individual versus family levels.
 
-```
-TITLE: Within saturated; Between independence; Table 14.7, p. 308;
-DATA: FILE IS "FamIQData.dat";
-VARIABLE: NAMES ARE
- family child wordlist cards matrices figures animals occupats;
-USEVARIABLES ARE wordlist cards matrices figures animals occupats;
-CLUSTER IS family;
-ANALYSIS: TYPE IS TWOLEVEL;
- ESTIMATOR IS MLR;
-MODEL:
- %WITHIN%
-  wordlist cards matrices figures animals occupats WITH
-  wordlist cards matrices figures animals occupats;
- %BETWEEN%
-OUTPUT: STDYX SAMPSTAT;
-```
+## Alternative independence and null benchmarks (`hox_m7`–`hox_m11b`)
+
+For completeness, Hox (Chapter 14, Tables 14.1 & 14.7) also compares several restricted benchmarks—independence at one level (`mfit7`–`mfit10`) and constraining all between-family variances to zero (`mfit11a`, `mfit11b`):
 
 ```{r}
+# mfit7: Within saturated, Between independence
 mobj7 <- update(
   mobj1,
-  TITLE = ~ "W/i saturated; B/w independence;", # Table 14.7, p. 308
+  TITLE = ~ "W/i saturated; B/w independence;",
   MODEL = ~ "
     %WITHIN%
       wordlist cards matrices figures animals occupats WITH
         wordlist cards matrices figures animals occupats;
-    %BETWEEN%")
-
+    %BETWEEN%"
+)
 mfit7 <- fit_mplus_example(mobj7, modelout = "hox_m7.inp")
-screenreg(mfit7, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
-```
 
-## Within independence, between saturated
-
-```
-TITLE: Within independence--Between saturated; Table 14.7, p. 308;
-DATA: FILE IS "FamIQData.dat";
-VARIABLE: NAMES ARE
- family child wordlist cards matrices figures animals occupats;
-USEVARIABLES ARE wordlist cards matrices figures animals occupats;
-CLUSTER IS family;
-ANALYSIS: TYPE IS TWOLEVEL;
- ESTIMATOR IS MLR;
-MODEL:
- %WITHIN%
- %BETWEEN%
-  wordlist cards matrices figures animals occupats WITH
-  wordlist cards matrices figures animals occupats;
-OUTPUT: STDYX SAMPSTAT;
-```
-
-```{r}
+# mfit8: Within independence, Between saturated
 mobj8 <- update(
   mobj1,
-  TITLE = ~ "W/i independence; B/w saturated;", # Table 14.7, p. 308
+  TITLE = ~ "W/i independence; B/w saturated;",
   MODEL = ~ "
     %WITHIN%
     %BETWEEN%
       wordlist cards matrices figures animals occupats WITH
-        wordlist cards matrices figures animals occupats;")
-
+        wordlist cards matrices figures animals occupats;"
+)
 mfit8 <- fit_mplus_example(mobj8, modelout = "hox_m8.inp")
-screenreg(mfit8, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
-```
 
-## Within independence, between one-factor
-
-```
-TITLE: Within independence--Between one factor
-DATA: FILE IS "FamIQData.dat";
-VARIABLE: NAMES ARE
- family child wordlist cards matrices figures animals occupats;
-USEVARIABLES ARE wordlist cards matrices figures animals occupats;
-CLUSTER IS family;
-ANALYSIS: TYPE IS TWOLEVEL;
- ESTIMATOR IS MLR;
-MODEL:
- %WITHIN%
- %BETWEEN%
-  general BY wordlist* cards matrices figures animals occupats;
-  general@1;
-OUTPUT: STDYX SAMPSTAT;
-```
-
-```{r}
+# mfit9: Within independence, Between 1-factor (also triggers a between-level Heywood case)
 mobj9 <- update(
   mobj1,
   TITLE = ~ "Within independence; Between one factor",
@@ -742,116 +745,95 @@ mobj9 <- update(
     %WITHIN%
     %BETWEEN%
       general BY wordlist* cards matrices figures animals occupats;
-      general@1;")
-
+      general@1;"
+)
 mfit9 <- fit_mplus_example(mobj9, modelout = "hox_m9.inp")
-screenreg(mfit9, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
-```
 
-## Within two-factor, between independence
-
-```
-TITLE: Within two factor--Between independence; Table 14.1, p. 301;
-DATA: FILE IS "FamIQData.dat";
-VARIABLE: NAMES ARE
- family child wordlist cards matrices figures animals occupats;
-USEVARIABLES ARE wordlist cards matrices figures animals occupats;
-CLUSTER IS family;
-ANALYSIS: TYPE IS TWOLEVEL;
- ESTIMATOR IS MLR;
-MODEL:
- %WITHIN%
-  numeric BY wordlist* cards matrices;
-  percept BY figures* animals occupats;
-  numeric@1 percept@1;
- %BETWEEN%
-OUTPUT: STDYX SAMPSTAT;
-```
-
-```{r}
+# mfit10: Within 2-factor, Between independence
 mobj10 <- update(
   mobj1,
-  TITLE = ~ "W/i two factor; B/w independence;", # Table 14.1, p. 301
+  TITLE = ~ "W/i two factor; B/w independence;",
   MODEL = ~ "
     %WITHIN%
       numeric BY wordlist* cards matrices;
       percept BY figures* animals occupats;
       numeric@1 percept@1;
-    %BETWEEN%")
-
+    %BETWEEN%"
+)
 mfit10 <- fit_mplus_example(mobj10, modelout = "hox_m10.inp")
-screenreg(mfit10, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
-```
 
-## Within two-factor, between null
-
-```
-TITLE: Within two factor--Between null; Table 14.1, p. 301;
-DATA: FILE IS "FamIQData.dat";
-VARIABLE: NAMES ARE
- family child wordlist cards matrices figures animals occupats;
-USEVARIABLES ARE wordlist cards matrices figures animals occupats;
-CLUSTER IS family;
-ANALYSIS: TYPE IS TWOLEVEL;
- ESTIMATOR IS MLR;
-MODEL:
- %WITHIN%
-  numeric BY wordlist* cards matrices;
-  percept BY figures* animals occupats;
-  numeric-percept@1;
- %BETWEEN%
- wordlist@0 cards@0 matrices@0 figures@0 animals@0 occupats@0;
-OUTPUT: STDYX SAMPSTAT;
-```
-
-```{r}
+# mfit11a: Within 2-factor, Between variances explicitly fixed to 0
 mobj11a <- update(
   mobj1,
-  TITLE = ~ "Within two factor; Between null;", #Table 14.1, p. 301
+  TITLE = ~ "Within two factor; Between null;",
   MODEL = ~ "
     %WITHIN%
       numeric BY wordlist* cards matrices;
       percept BY figures* animals occupats;
       numeric@1 percept@1;
     %BETWEEN%
-      wordlist@0 cards@0 matrices@0 figures@0 animals@0 occupats@0;")
-
+      wordlist@0 cards@0 matrices@0 figures@0 animals@0 occupats@0;"
+)
 mfit11a <- fit_mplus_example(mobj11a, modelout = "hox_m11a.inp")
-screenreg(mfit11a, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
-```
 
-Different assumption in which we force variance to be at level 1 only, rather than
-allowing for it to be at L1 and L2, but constraining L2 to zero.
-```{r}
+# mfit11b: Declaring all variables WITHIN-only (changes the H1 benchmark!)
 mobj11b <- update(
   mobj1,
-  TITLE = ~ "Within two factor--Between null; Table 14.1, p. 301;",
+  TITLE = ~ "Within two factor--Between null (WITHIN-only);",
   VARIABLE = ~ . + "WITHIN ARE wordlist cards matrices figures animals occupats;",
   MODEL = ~ "
     %WITHIN%
       numeric BY wordlist* cards matrices;
       percept BY figures* animals occupats;
       numeric@1 percept@1;
-    %BETWEEN%")
-
+    %BETWEEN%"
+)
 mfit11b <- fit_mplus_example(mobj11b, modelout = "hox_m11b.inp")
-screenreg(mfit11b, single.row=TRUE, summaries = c("AICC", "CFI", "SRMR.Within", "SRMR.Between"), type="stdyx")
 ```
 
-## Model selection
+::: {.callout-warning}
+## Two important pitfalls demonstrated by `mfit11a` and `mfit11b`
+1. **Exploding `STDYX` estimates when variances are fixed to zero (`mfit11a`):** Because `mfit11a` fixes all between-family variances to `0` (`wordlist@0 ...`), dividing the between-level means (~30) by near-zero between SDs causes Mplus `STDYX` standardized means to blow up to `~3000` (`2994.25`, `3011.75`). Always inspect *unstandardized* output when variances are constrained to zero.
+2. **Spurious `CFI = 1.000` when changing `WITHIN =` (`mfit11b`):** Compare `mfit11a` and `mfit11b` below. Both have virtually identical log-likelihoods (`LL = -6556.06` vs. `-6556.08`) and `AICc` (`13152.12` vs. `13152.15`)—far worse than `mfit6` (`LL = -6400.32`, `AICc = 12868.03`). Yet `mfit11b` prints a deceptively perfect `CFI = 1.000`, `RMSEA = 0.000`, `SRMR (B) = 0.000`! Why? Declaring all six variables `WITHIN` removes between-family variances and covariances from Mplus's H1 saturated model, blinding $\chi^2$, CFI, RMSEA, and SRMR to the massive unmodeled between-family covariance. Never compare $\chi^2$/CFI/RMSEA across models that change `WITHIN`/`BETWEEN` declarations.
+:::
+
+## Model selection across all Hox models
+
+Sorting all 11 comparable models (sharing the same two-level H1 saturated benchmark) by `AICc`, alongside `mfit11b` shown separately for contrast:
 
 ```{r}
-SummaryTable(list(mfit1, mfit2, mfit3, mfit4, mfit5, mfit6, mfit7, mfit8, mfit9, mfit10, mfit11a),
-            keepCols = c("Title", "LL", "Parameters", "AICC",
-                         "BIC", "RMSEA_Estimate", "CFI", "SRMR.Within", "SRMR.Between"),
-                         sortBy = "AICC")
+mplus_fit_table(
+  list(mfit1, mfit2, mfit3, mfit4, mfit5, mfit6, mfit7, mfit8, mfit9, mfit10, mfit11a),
+  labels = c(
+    "mfit1: Indep W / Indep B",
+    "mfit2: Sat W / Sat B",
+    "mfit3: 1-fac W / 1-fac B (saddle pt)",
+    "mfit4: Sat W / 1-fac B",
+    "mfit5: 2-fac W / Sat B",
+    "mfit6: 2-fac W / 1-fac B (best)",
+    "mfit7: Sat W / Indep B",
+    "mfit8: Indep W / Sat B",
+    "mfit9: Indep W / 1-fac B (Heywood)",
+    "mfit10: 2-fac W / Indep B",
+    "mfit11a: 2-fac W / Null B (@0)"
+  ),
+  sort_by_aicc = TRUE,
+  caption = "Hox Family IQ model comparison (sorted by AICc)"
+)
+
+mplus_fit_table(
+  list(mfit11a, mfit11b),
+  labels = c("mfit11a: 2-fac W / Null B (@0, two-level H1)",
+             "mfit11b: 2-fac W / WITHIN-only (within-only H1)"),
+  caption = "Contrast: identical log-likelihood, radically different fit indices due to H1 benchmark"
+)
 ```
 
-# A two-level SEM in lavaan
+`mfit6` (2-factor within, 1-factor between) wins decisively on both `AICc` (`12868.03`, $\Delta\text{AIC}_c = 12.01$ ahead of the next-best model `mfit4`) and `BIC` (`12986.37`, $\Delta\text{BIC} = 40.67$), while achieving exact global and level-specific fit (`CFI = 1.000`, `RMSEA = 0.000`, `SRMR (W) = 0.022`, `SRMR (B) = 0.018`).
 
-The following example uses the bundled `Demo.twolevel` data, with observations nested within clusters. Each level has its own factor and predictors. Level 1 describes within-cluster variation; level 2 describes between-cluster variation. The two levels may have different loadings and regression coefficients.
+# A two-level SEM in `lavaan`
 
-Adapted from the [official lavaan multilevel tutorial](https://lavaan.ugent.be/tutorial/multilevel.html).
+Finally, let's fit a two-level SEM natively in R using `lavaan`'s `level: 1` / `level: 2` syntax on the bundled `Demo.twolevel` dataset (adapted from the [official `lavaan` multilevel tutorial](https://lavaan.ugent.be/tutorial/multilevel.html)). Each level has its own measurement model and structural predictors, and `lavaan` performs latent within/between decomposition automatically for variables appearing at both levels (`y1`–`y3`).
 
 ```{r}
 twolevel_model <- '
@@ -864,7 +846,30 @@ twolevel_model <- '
 '
 fit_twolevel <- lavaan::sem(twolevel_model, data = lavaan::Demo.twolevel,
                             cluster = "cluster")
-summary(fit_twolevel, fit.measures = TRUE)
+
+fitMeasures(
+  fit_twolevel,
+  c("npar", "chisq", "df", "pvalue", "cfi", "tli", "rmsea",
+    "srmr_within", "srmr_between", "aic", "bic")
+)
 ```
 
-Use `lavInspect(fit_twolevel, "icc")` to inspect intraclass correlations. Multilevel SEM requires enough independent clusters and sufficient within- and between-cluster variation; a large number of individual rows alone does not guarantee stable between-level estimates.
+Inspecting the factor loadings and structural regressions by level (plus the estimated intraclass correlations via `lavInspect(fit_twolevel, "icc")`):
+
+```{r}
+pe_tl <- subset(parameterEstimates(fit_twolevel, standardized = TRUE), op %in% c("=~", "~"))
+pe_tl$Level <- ifelse(pe_tl$level == 1, "Within (L1)", "Between (L2)")
+pe_tl[, c("Level", "lhs", "op", "rhs", "est", "se", "z", "pvalue", "std.all")]
+
+icc_lav <- lavInspect(fit_twolevel, "icc")
+kable(
+  data.frame(Variable = names(icc_lav), ICC = sprintf("%.3f", as.numeric(icc_lav))),
+  align = c("l", "r"), row.names = FALSE,
+  caption = "Intraclass correlations from Demo.twolevel"
+)
+```
+
+Notice two practical takeaways from this `lavaan` example:
+
+- **Level-specific fit:** `lavaan` reports both `srmr_within` (`0.004`) and `srmr_between` (`0.034`) directly (and full `summary(fit_twolevel, fit.measures = TRUE)` also reports level-specific $\chi^2$/CFI/RMSEA following Ryu & West, 2009).
+- **Current `lavaan` scope & limits:** `lavaan` handles two-level continuous CFA/SEM with latent decomposition cleanly, but does *not* yet support random slopes (`TYPE = TWOLEVEL RANDOM`), three-level models, or categorical multilevel indicators—for those, Mplus (or Bayesian software such as Stan/`brms`/`blavaan` extensions) remains necessary. And across all MSEM tools, remember that stable between-level estimates depend on having enough independent clusters ($J$), not just a large total number of individual rows ($N$).
